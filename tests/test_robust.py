@@ -3,13 +3,35 @@ import pytest
 
 from src.channel import nominal_channel
 from src.robust import (
-    L_real_wc, feasible_direction, is_valid_channel, project_channel,
+    L_real_wc, feasible_direction, is_valid_channel, l_mis_of_candidate, project_channel,
     project_doubly_stochastic, project_row_to_simplex, project_to_set,
 )
 from src.semantic import analytic_S
-from src.sensitivity import worst_case_spectral
+from src.sensitivity import L_mis_trace, perturbation_structure, worst_case_spectral
 
 CFG_ARGS = (1.0, 1.0, 1.0, 0.1)
+
+
+def test_perturbation_structure_matches_exact_loss_for_row_stochastic_channels():
+    rng = np.random.default_rng(5)
+    pi = np.full(4, 0.25)
+    W_hat = nominal_channel(0.10, 0.10, "range_optimistic", 0.02)
+    for alpha in (0.0, 0.3, 1.0):
+        S = analytic_S(alpha, *CFG_ARGS)
+        W = project_channel(W_hat + rng.normal(0.0, 0.05, (4, 4)))
+        st = perturbation_structure(S, W_hat, W)
+        assert st["L_mis"] == pytest.approx(l_mis_of_candidate(S, W_hat, W, pi), rel=1e-10)
+        assert sum(st["L_mis_by_mode"].values()) == pytest.approx(st["L_mis"])
+
+
+def test_perturbation_structure_reduces_to_trace_formula_without_column_sum_change():
+    S = analytic_S(0.4, *CFG_ARGS)
+    W_hat = nominal_channel(0.10, 0.10, "range_optimistic", 0.02)
+    W = nominal_channel(0.10, 0.10, "matched", 0.02)
+    st = perturbation_structure(S, W_hat, W)
+    assert np.allclose(st["column_sum_change"], 0.0)
+    assert st["L_mis"] == pytest.approx(st["L_direct"])
+    assert st["L_mis"] == pytest.approx(L_mis_trace(S, W_hat - W))
 
 
 def test_simplex_projection_of_valid_row_is_identity():

@@ -93,7 +93,7 @@ def allocations_for(N, S, pi, W, rng):
         ("sens_general_oracle", allocate_sensitivity_general(N, S, pi, W, N_MIN_PER_TOKEN)),
     ):
         out[name] = (n, probe_channel(W, n, rng))
-    W_ts, n_ts = allocate_two_stage(N, S, W, rng, PILOT_FRACTION, N_MIN_PER_TOKEN)
+    W_ts, n_ts = allocate_two_stage(N, S, pi, W, rng, PILOT_FRACTION, N_MIN_PER_TOKEN)
     out["sens_two_stage"] = (n_ts, W_ts)
     return out
 
@@ -158,22 +158,31 @@ def part3_probe_saving():
     rows = []
     for h in H_GRID:
         W = deployment_channel(h)
-        a = sensitivity_weights(S, W)
+        a = sensitivity_weights_general(S, pi, W)
         n_u = allocate_uniform(N_check, 4, N_MIN_PER_TOKEN)
-        n_s = allocate_sensitivity(N_check, S, W, N_MIN_PER_TOKEN)
+        n_s = allocate_sensitivity_general(N_check, S, pi, W, N_MIN_PER_TOKEN)
         l_u = [l_mis_between(S, pi, W, floor_rows(probe_channel(W, n_u, rng), PROB_FLOOR)) for _ in range(N_REP_SAVING)]
         l_s = [l_mis_between(S, pi, W, floor_rows(probe_channel(W, n_s, rng), PROB_FLOOR)) for _ in range(N_REP_SAVING)]
+        l_t = [l_mis_between(S, pi, W, floor_rows(
+            allocate_two_stage(N_check, S, pi, W, rng, PILOT_FRACTION, N_MIN_PER_TOKEN)[0], PROB_FLOOR))
+            for _ in range(N_REP_SAVING)]
+        se = lambda l_x: float(np.sqrt(np.var(l_x) / np.mean(l_u) ** 2
+                                       + np.mean(l_x) ** 2 * np.var(l_u) / np.mean(l_u) ** 4) / np.sqrt(N_REP_SAVING))
         # loss ~ 1/N, so the loss ratio equals the probe-count ratio
         rows.append({
             "h": h, "flip_probs": (0.10 + h * HETERO_D).tolist(), "a_z": a.tolist(),
             "saving_analytic": analytic_probe_saving(a),
-            "saving_mc": float(1.0 - np.mean(l_s) / np.mean(l_u)),
+            "saving_mc": float(1.0 - np.mean(l_s) / np.mean(l_u)), "saving_mc_se": se(l_s),
+            "saving_two_stage_mc": float(1.0 - np.mean(l_t) / np.mean(l_u)), "saving_two_stage_se": se(l_t),
             "L_uniform_mc": float(np.mean(l_u)), "L_sens_mc": float(np.mean(l_s)),
+            "L_two_stage_mc": float(np.mean(l_t)),
             "n_uniform": n_u.tolist(), "n_sens": n_s.tolist(),
         })
-    print("3. Probe saving of sensitivity probing over uniform probing:")
+    print("3. Probe saving over uniform probing (general weights):")
     for r in rows:
-        print(f"   h={r['h']:.2f}  analytic {100 * r['saving_analytic']:5.1f}%   MC {100 * r['saving_mc']:5.1f}%")
+        print(f"   h={r['h']:.2f}  oracle analytic {100 * r['saving_analytic']:5.1f}%   "
+              f"oracle MC {100 * r['saving_mc']:5.1f}% +- {100 * r['saving_mc_se']:.1f}   "
+              f"two-stage MC {100 * r['saving_two_stage_mc']:5.1f}% +- {100 * r['saving_two_stage_se']:.1f}")
     save("ext3_probe_saving.json", {"seed": [BASE_SEED, 3], "N_check": N_check, "n_rep": N_REP_SAVING, "rows": rows})
     return rows
 
@@ -183,7 +192,7 @@ def part3_probe_saving():
 def final_loss(alpha, beta, pi, W, rng, N_max):
     sigma0_sq, N_probe = sensing_budget_params(beta, SIGMA_REF_SQ, EPS_S, N_PROBE_MIN, N_max)
     S = analytic_S(alpha, CFG["a_r"], CFG["a_v"], sigma0_sq, CFG["eps"])
-    W_tilde, _ = allocate_two_stage(N_probe, S, W, rng, PILOT_FRACTION, N_MIN_PER_TOKEN)
+    W_tilde, _ = allocate_two_stage(N_probe, S, pi, W, rng, PILOT_FRACTION, N_MIN_PER_TOKEN)
     return total_brier_with_estimated_channel(S, pi, W, W_tilde, PROB_FLOOR)
 
 
@@ -218,7 +227,8 @@ def joint_grid(N_max, verbose):
             "bayes_risk_at_alpha_star": float(bayes[j_star]),
             "probing_penalty_at_alpha_star": float(np.mean(eval_losses) - bayes[j_star]),
         })
-    best = min(rows, key=lambda r: r["loss_eval_mean"])
+    # chosen on the selection runs only
+    best = min(rows, key=lambda r: r["loss_selected_seeds"])
     if verbose:
         print(f"4. Joint budget (N_max={N_max}): beta*={best['beta']:.2f} (sigma0^2={best['sigma0_sq']:.2f}, "
               f"N_probe={best['N_probe']}), alpha*={best['alpha_star']:.2f}, "
@@ -231,7 +241,7 @@ def joint_grid(N_max, verbose):
 
 
 def part4_joint_budget():
-    grid, rows, _ = joint_grid(N_PROBE_MAX, verbose=True)
+    grid, rows, selected = joint_grid(N_PROBE_MAX, verbose=True)
     sweep = []
     for N_max in N_MAX_SWEEP:
         _, _, best = joint_grid(N_max, verbose=False)
@@ -242,7 +252,7 @@ def part4_joint_budget():
         "seed_base": BASE_SEED, "beta_grid": BETA_GRID.tolist(), "alpha_grid": ALPHA_GRID.tolist(),
         "sigma_ref_sq": SIGMA_REF_SQ, "eps_s": EPS_S, "N_probe_min": N_PROBE_MIN, "N_probe_max": N_PROBE_MAX,
         "n_select_seeds": N_SELECT_SEEDS, "n_eval_seeds": N_EVAL_SEEDS,
-        "loss_grid_selection_seeds": grid.tolist(), "rows": rows, "N_max_sweep": sweep,
+        "loss_grid_selection_seeds": grid.tolist(), "rows": rows, "selected": selected, "N_max_sweep": sweep,
     })
     return grid, rows, sweep
 
@@ -297,8 +307,13 @@ def fig7b(saving_rows, results):
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
     ax = axes[0]
     h = [r["h"] for r in saving_rows]
-    ax.plot(h, [100 * r["saving_analytic"] for r in saving_rows], "k-o", ms=4, label="analytic")
-    ax.plot(h, [100 * r["saving_mc"] for r in saving_rows], "r--s", ms=4, label="Monte Carlo (N = 512)")
+    ax.plot(h, [100 * r["saving_analytic"] for r in saving_rows], "k-o", ms=4, label="oracle, analytic")
+    ax.errorbar(h, [100 * r["saving_mc"] for r in saving_rows], yerr=[100 * r["saving_mc_se"] for r in saving_rows],
+                fmt="r--s", ms=4, capsize=2, label="oracle, Monte Carlo (N = 512)")
+    ax.errorbar(h, [100 * r["saving_two_stage_mc"] for r in saving_rows],
+                yerr=[100 * r["saving_two_stage_se"] for r in saving_rows],
+                fmt="b:^", ms=4, capsize=2, label="two-stage (practical), Monte Carlo (N = 512)")
+    ax.axhline(0.0, color="gray", lw=0.8)
     ax.set_xlabel("channel heterogeneity h")
     ax.set_ylabel("probes saved vs uniform (%)")
     ax.set_title("Probe saving of sensitivity probing", fontsize=10)
@@ -366,11 +381,13 @@ def summary_table(results, saving_rows, joint_rows):
         a = next(r for r in results["A_uniform_prior"]["rows"] if r["N_probe"] == N)[name]["L_adopt_mean"]
         b = next(r for r in results["B_nonuniform_prior"]["rows"] if r["N_probe"] == N)[name]["L_adopt_mean"]
         lines.append(f"| {label} | {a:.3e} | {b:.3e} |")
-    lines += ["", "| h | probes saved (analytic) | probes saved (MC) |", "|---|---|---|"]
+    lines += ["", "| h | oracle, analytic | oracle, MC | two-stage (practical), MC |", "|---|---|---|---|"]
     for r in saving_rows:
-        lines.append(f"| {r['h']:.2f} | {100 * r['saving_analytic']:.1f}% | {100 * r['saving_mc']:.1f}% |")
-    best = min(joint_rows, key=lambda r: r["loss_eval_mean"])
-    lines += ["", f"Joint budget optimum: beta* = {best['beta']:.2f}, alpha* = {best['alpha_star']:.2f}, "
+        lines.append(f"| {r['h']:.2f} | {100 * r['saving_analytic']:.1f}% | "
+                     f"{100 * r['saving_mc']:.1f}% +- {100 * r['saving_mc_se']:.1f} | "
+                     f"{100 * r['saving_two_stage_mc']:.1f}% +- {100 * r['saving_two_stage_se']:.1f} |")
+    best = min(joint_rows, key=lambda r: r["loss_selected_seeds"])
+    lines += ["", f"Joint budget, selected on the selection runs: beta* = {best['beta']:.2f}, alpha* = {best['alpha_star']:.2f}, "
                   f"N_probe = {best['N_probe']}, final Brier = {best['loss_eval_mean']:.4f} +/- {best['loss_eval_std']:.4f}"]
     (ROOT / "results" / "ext3_summary_table.md").write_text("\n".join(lines))
 

@@ -8,7 +8,7 @@ import numpy as np
 
 from src.channel import actual_channel
 from src.design import alpha_star_map, pareto_selection, task_vs_mismatch_sweep
-from src.metrics import R_task_direct
+from src.metrics import (L_mis_direct, R_task_direct, exact_brier_of_mismatched_receiver, prior_risk)
 from src.posterior import end_to_end, posterior
 from src.semantic import analytic_S
 from src.sensitivity import R_task_trace
@@ -21,6 +21,10 @@ LAMBDA_CURVES_Q = [1.0, 0.75, 0.6, 0.5]
 Q_GRID = np.round(np.linspace(0.0, 1.0, 21), 2)  # rounded so q values are exact dict keys
 Q_CASES = {"velocity_oriented": 0.0, "mixed_uncertain": 0.5, "range_oriented": 1.0}
 LAMBDA_HIGHLIGHT = (5.0, 10.0, 20.0)
+
+P_HAT_GRID = [0.001, 0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45]
+P_TRUE_GRID = [0.02, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40]
+LAMBDA_TOTAL = [0.0, 1.0, 5.0, 10.0, 20.0]
 
 
 def load_cfg():
@@ -86,6 +90,101 @@ def run_allocation_map(sweep):
               f"for lambda up to {max(r['lambda'] for r in interior):.1f}, then jumps to "
               f"{min(r['alpha_star'] for r in q1):.2f}")
     return rows
+
+
+def total_loss_case(cfg, alphas, p_r_true, p_r_hat):
+    args = (cfg["a_r"], cfg["a_v"], cfg["sigma0_sq"], cfg["eps"])
+    pi = np.full(cfg["C"], 1.0 / cfg["C"])
+    W, W_hat = actual_channel(p_r_true, cfg["p_v"]), actual_channel(p_r_hat, cfg["p_v"])
+    R, L, T = [], [], []
+    for a in alphas:
+        S = analytic_S(a, *args)
+        A = end_to_end(S, W)
+        rho, rho_hat = posterior(pi, A), posterior(pi, end_to_end(S, W_hat))
+        R.append(R_task_direct(pi, rho, A))
+        L.append(L_mis_direct(pi, rho, rho_hat, A))
+        T.append(exact_brier_of_mismatched_receiver(pi, rho, rho_hat, A))
+    R, L, T = np.array(R), np.array(L), np.array(T)
+    assert np.allclose(T, prior_risk(pi) - R + L, atol=1e-12)
+
+    designs = {}
+    for lam in LAMBDA_TOTAL:
+        i = int(np.argmax(R - lam * L))
+        designs[f"{lam:g}"] = {"alpha": float(alphas[i]), "total": float(T[i]), "R_task": float(R[i]),
+                               "L_mis": float(L[i])}
+    ref = designs["0"]["total"]
+    for d in designs.values():
+        d["improvement"] = float(ref - d["total"])
+        d["improvement_rel"] = float((ref - d["total"]) / ref)
+    i_opt = int(np.argmin(T))
+    return {"p_r_true": p_r_true, "p_r_hat": p_r_hat, "eps_F": float(np.linalg.norm(W_hat - W)),
+            "alpha_total_opt": float(alphas[i_opt]), "total_opt": float(T[i_opt]),
+            "designs": designs, "total_curve": T.tolist()}
+
+
+def run_total_loss(cfg, sweep):
+    alphas = np.asarray(sweep["alpha"])
+    families = {
+        "receiver_assumption_varies": [total_loss_case(cfg, alphas, cfg["p_r"], p) for p in P_HAT_GRID],
+        "true_channel_varies": [total_loss_case(cfg, alphas, p, cfg["p_hat_low"]) for p in P_TRUE_GRID],
+    }
+    save("ext1_total_loss.json", {"lambda_grid": LAMBDA_TOTAL, "alpha": alphas, "p_v": cfg["p_v"],
+                                  "families": families})
+    print("5. Total expected Brier loss vs mismatch magnitude "
+          "(improvement of each lambda-design over the information-only design, in %):")
+    lines = []
+    for name, rows in families.items():
+        print(f"   {name}:")
+        lines += [f"{name.replace('_', ' ')}", "",
+                  "| true p_r | assumed p_r | eps_F | best alpha for total loss | "
+                  + " | ".join(f"lambda = {l:g}: alpha, total loss, improvement" for l in LAMBDA_TOTAL[1:]) + " |",
+                  "|---|---|---|---|" + "---|" * (len(LAMBDA_TOTAL) - 1)]
+        for r in rows:
+            d = r["designs"]
+            print(f"     true {r['p_r_true']:.3f} assumed {r['p_r_hat']:.3f} (eps {r['eps_F']:.3f}): "
+                  f"total-optimal alpha {r['alpha_total_opt']:.2f}; "
+                  + "  ".join(f"lam {l:g}: a={d[f'{l:g}']['alpha']:.2f} {100 * d[f'{l:g}']['improvement_rel']:+.2f}%"
+                              for l in LAMBDA_TOTAL[1:]))
+            lines.append(f"| {r['p_r_true']:.3f} | {r['p_r_hat']:.3f} | {r['eps_F']:.3f} | {r['alpha_total_opt']:.2f} | "
+                         + " | ".join(f"{d[f'{l:g}']['alpha']:.2f}, {d[f'{l:g}']['total']:.4f}, "
+                                      f"{100 * d[f'{l:g}']['improvement_rel']:+.2f}%" for l in LAMBDA_TOTAL[1:]) + " |")
+        lines.append("")
+    lines.append("Improvement = (total loss of the information-only design - total loss of the lambda-design) / "
+                 "total loss of the information-only design. Negative values mean the lambda-design is worse.")
+    (ROOT / "results" / "ext1_total_loss_table.md").write_text("\n".join(lines) + "\n")
+    return families
+
+
+def fig_total_loss(cfg, families):
+    colors = {"0": "k", "1": "tab:green", "5": "tab:orange", "10": "tab:red", "20": "tab:purple"}
+    spec = {"receiver_assumption_varies": ("p_r_hat", "assumed range flip probability", cfg["p_r"],
+                                           f"true range flip probability = {cfg['p_r']}"),
+            "true_channel_varies": ("p_r_true", "true range flip probability", cfg["p_hat_low"],
+                                    f"assumed range flip probability = {cfg['p_hat_low']}")}
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    for i, (name, rows) in enumerate(families.items()):
+        key, xlabel, matched, title = spec[name]
+        x = [r[key] for r in rows]
+        for lam, c in colors.items():
+            label = "information only (lambda = 0)" if lam == "0" else f"lambda = {lam}"
+            axes[i, 0].plot(x, [r["designs"][lam]["total"] for r in rows], color=c, marker="o", ms=3, label=label)
+            if lam != "0":
+                axes[i, 1].plot(x, [100 * r["designs"][lam]["improvement_rel"] for r in rows], color=c, marker="o",
+                                ms=3, label=label)
+        axes[i, 1].axhline(0.0, color="k", lw=0.8)
+        for ax, ylabel in ((axes[i, 0], "total expected Brier loss"),
+                           (axes[i, 1], "improvement over information-only design (%)")):
+            ax.axvline(matched, color="gray", ls=":", lw=1)
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(ylabel)
+            ax.set_title(title + " (dotted line: no mismatch)", fontsize=9)
+            ax.grid(alpha=0.3)
+        axes[i, 0].legend(fontsize=7)
+    fig.suptitle("Total expected Brier loss of the lambda-designs vs mismatch magnitude")
+    fig.tight_layout()
+    fig.savefig(ROOT / "figures" / "fig3b_total_loss_vs_mismatch.png", dpi=150)
+    plt.close(fig)
+    print("   Saved figures/fig3b_total_loss_vs_mismatch.png and results/ext1_total_loss*.{json,md}")
 
 
 def make_figures(sweep, pareto_cases, alpha_star_rows):
@@ -165,7 +264,7 @@ def make_figures(sweep, pareto_cases, alpha_star_rows):
     fig.savefig(ROOT / "figures" / "fig4_alpha_star_map.png", dpi=150)
     plt.close(fig)
 
-    print("5. Saved figures/fig3_pareto_frontier.png and figures/fig4_alpha_star_map.png")
+    print("6. Saved figures/fig3_pareto_frontier.png and figures/fig4_alpha_star_map.png")
 
 
 def make_summary_table(pareto_cases):
@@ -183,7 +282,7 @@ def make_summary_table(pareto_cases):
                      f"{p['L_mis']:.5f} | {100 * (p['L_mis'] / ref['L_mis'] - 1):+.0f}% |")
     lines += ["", "lambda = 1 coincides with max V_prob, since V_prob = R_task - L_mis is J_lambda at lambda = 1."]
     (ROOT / "results" / "ext1_summary_table.md").write_text("\n".join(lines) + "\n")
-    print("6. Saved results/ext1_summary_table.md")
+    print("7. Saved results/ext1_summary_table.md")
 
 
 def main():
@@ -192,6 +291,8 @@ def main():
     sweep = build_sweep(cfg)
     pareto_cases = run_pareto(sweep)
     alpha_star_rows = run_allocation_map(sweep)
+    families = run_total_loss(cfg, sweep)
+    fig_total_loss(cfg, families)
     make_figures(sweep, pareto_cases, alpha_star_rows)
     make_summary_table(pareto_cases)
     print("\nAll results saved under results/ and figures/.")

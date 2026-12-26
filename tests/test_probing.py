@@ -79,7 +79,7 @@ def test_sensitivity_allocation_follows_sqrt_of_weights():
 def test_two_stage_uses_the_whole_budget_and_returns_valid_estimate():
     S = analytic_S(0.5, *CFG_ARGS)
     for N in (8, 40, 500):
-        W_tilde, n = allocate_two_stage(N, S, W_TOK, np.random.default_rng(2), 0.2, 2)
+        W_tilde, n = allocate_two_stage(N, S, PI_U, W_TOK, np.random.default_rng(2), 0.2, 2)
         assert n.sum() == N and n.min() >= 2
         assert np.allclose(W_tilde.sum(axis=1), 1.0) and W_tilde.min() >= 0
 

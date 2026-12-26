@@ -80,7 +80,7 @@ def allocate_sensitivity(N, S, W_rows, n_min=1):
     return round_preserving_total(np.sqrt(np.maximum(a, 0.0)), N, n_min)
 
 
-def allocate_two_stage(N, S, W, rng, pilot_fraction=0.2, n_min=1):
+def allocate_two_stage(N, S, pi, W, rng, pilot_fraction=0.2, n_min=1):
     
     K = S.shape[1]
     N_pilot = max(K * n_min, int(round(pilot_fraction * N)))
@@ -95,7 +95,7 @@ def allocate_two_stage(N, S, W, rng, pilot_fraction=0.2, n_min=1):
 
     
     W_smooth = (W_pilot * n_pilot[:, None] + 1.0) / (n_pilot[:, None] + W.shape[1])
-    a = sensitivity_weights(S, W_smooth)
+    a = sensitivity_weights_general(S, pi, W_smooth)
     n_main = round_preserving_total(np.sqrt(np.maximum(a, 0.0)), N_main, 0)
 
     main_counts = np.zeros_like(W_pilot)

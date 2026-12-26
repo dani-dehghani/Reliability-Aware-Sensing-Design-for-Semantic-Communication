@@ -45,6 +45,32 @@ def L_mis_modes(S, dW, atol=1e-8):
     return float(np.sum(lam_s ** 2 * lam_d ** 2) / C)
 
 
+MODE_NAMES = ("velocity", "range", "joint")
+
+
+def perturbation_structure(S, W_hat, W):
+    # L_mis = 1/C * sum_m ||H (d_m + c_m * W_hat[:, m])||^2 / (1 + c_m)
+    C = S.shape[0]
+    H, V = H_matrix(S), _hadamard_basis(C)
+    d = W_hat - W
+    c = (W - W_hat).sum(axis=0)
+    s = np.diag(V.T @ H @ V)
+    scale = (s ** 2)[:, None] / C
+
+    def by_mode(E, denom):
+        return (scale * (V.T @ E) ** 2 / denom[None, :]).sum(axis=1)[1:]
+
+    total = by_mode(d + W_hat * c[None, :], 1.0 + c)
+    direct = by_mode(d, np.ones(C))
+    return {
+        "column_sum_change": c.tolist(),
+        "L_mis": float(total.sum()),
+        "L_direct": float(direct.sum()),
+        "L_mis_by_mode": dict(zip(MODE_NAMES, total.tolist())),
+        "L_direct_by_mode": dict(zip(MODE_NAMES, direct.tolist())),
+    }
+
+
 def worst_case_spectral(S, delta):
     C = S.shape[0]
     Gs = Gs_matrix(S)
